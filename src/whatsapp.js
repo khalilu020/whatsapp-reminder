@@ -28,8 +28,10 @@ export function formatPhoneToJid(phoneNumber) {
 }
 
 export class WhatsAppService {
-  constructor(store) {
+  constructor(store, sessionId = 'default') {
     this.store = store;
+    this.sessionId =
+        String(sessionId || 'default').replace(/[^a-zA-Z0-9_-]/g, '').slice(0, 50) || 'default';
     this.sock = null;
     this.status = 'initializing'; // initializing | waiting_qr | connected | reconnecting | disconnected
     this.qrRaw = null;
@@ -38,10 +40,12 @@ export class WhatsAppService {
     this.lastError = null;
     this.reconnectTimer = null;
     this.clearAuthFn = null;
+    this.keepAliveTimer = null;
   }
 
   getStatus() {
     return {
+      sessionId: this.sessionId,
       status: this.status,
       connected: this.status === 'connected',
       user: this.connectedUser,
@@ -63,19 +67,24 @@ export class WhatsAppService {
     let state;
     let saveCreds;
 
+    const collectionName =
+        this.sessionId === 'default' ? 'wa_auth_state' : `wa_auth_${this.sessionId}`;
+    const authDir =
+        this.sessionId === 'default' ? AUTH_DIR : `${AUTH_DIR}_${this.sessionId}`;
+
     const mongoDb = this.store?.getMongoDb?.();
     if (mongoDb) {
-      const mongoAuth = await useMongoAuthState(mongoDb);
+      const mongoAuth = await useMongoAuthState(mongoDb, collectionName);
       state = mongoAuth.state;
       saveCreds = mongoAuth.saveCreds;
       this.clearAuthFn = mongoAuth.clearAll;
     } else {
-      await fs.mkdir(AUTH_DIR, { recursive: true });
-      const fileAuth = await useMultiFileAuthState(AUTH_DIR);
+      await fs.mkdir(authDir, { recursive: true });
+      const fileAuth = await useMultiFileAuthState(authDir);
       state = fileAuth.state;
       saveCreds = fileAuth.saveCreds;
       this.clearAuthFn = async () => {
-        await fs.rm(AUTH_DIR, { recursive: true, force: true });
+        await fs.rm(authDir, { recursive: true, force: true });
       };
     }
 
@@ -273,6 +282,35 @@ export class WhatsAppService {
     }
 
     throw lastError || new Error(`Failed to send WhatsApp message to ${targetJid}`);
+  }
+}
+
+export class WhatsAppManager {
+  constructor(store) {
+    this.store = store;
+    this.services = new Map();
+  }
+
+  getService(sessionId = 'default') {
+    const cleanId =
+        String(sessionId || 'default').replace(/[^a-zA-Z0-9_-]/g, '').slice(0, 50) || 'default';
+    if (!this.services.has(cleanId)) {
+      const service = new WhatsAppService(this.store, cleanId);
+      this.services.set(cleanId, service);
+      service.start().catch((err) => {
+        console.warn(`[WhatsApp] Start error for session ${cleanId}:`, err.message);
+      });
+    }
+    return this.services.get(cleanId);
+  }
+
+  async closeAll() {
+    for (const service of this.services.values()) {
+      try {
+        if (service.sock) await service.sock.logout();
+      } catch (_) {}
+    }
+    this.services.clear();
   }
 }
 

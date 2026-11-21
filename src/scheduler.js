@@ -122,9 +122,9 @@ export function buildReminderMessage(schedule) {
 }
 
 export class ReminderScheduler {
-  constructor(store, whatsappService, options = {}) {
+  constructor(store, whatsappManager, options = {}) {
     this.store = store;
-    this.whatsapp = whatsappService;
+    this.whatsappManager = whatsappManager;
     this.defaultTimezone = options.defaultTimezone || 'UTC';
     this.intervalMs = options.intervalMs || 15000; // Check every 15 seconds for exact-minute precision
     this.timer = null;
@@ -166,8 +166,11 @@ export class ReminderScheduler {
 
         const messageText = buildReminderMessage(schedule);
         try {
-          const result = await this.whatsapp.sendMessage(schedule.phoneNumber, messageText);
-          console.log(`[Scheduler] Sent WhatsApp reminder "${schedule.title}" to ${schedule.phoneNumber}`);
+          const service = this.whatsappManager?.getService
+            ? this.whatsappManager.getService(schedule.sessionId || 'default')
+            : this.whatsappManager;
+          const result = await service.sendMessage(schedule.phoneNumber, messageText);
+          console.log(`[Scheduler] Sent WhatsApp reminder "${schedule.title}" to ${schedule.phoneNumber} (session: ${schedule.sessionId || 'default'})`);
 
           await this.store.upsertSchedule({
             ...schedule,

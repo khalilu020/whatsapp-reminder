@@ -4,7 +4,7 @@ import { fileURLToPath } from 'node:url';
 import express from 'express';
 import cors from 'cors';
 import { ReminderStore } from './store.js';
-import { WhatsAppService } from './whatsapp.js';
+import { WhatsAppManager } from './whatsapp.js';
 import { ReminderScheduler } from './scheduler.js';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
@@ -17,6 +17,16 @@ const app = express();
 app.use(cors());
 app.use(express.json({ limit: '1mb' }));
 
+// Helper to isolate sessions per device / installation
+function getSessionId(req) {
+  const raw =
+      req.headers['x-session-id'] ||
+      req.query?.sessionId ||
+      req.body?.sessionId ||
+      'default';
+  return String(raw).replace(/[^a-zA-Z0-9_-]/g, '').slice(0, 50) || 'default';
+}
+
 // Optional API key middleware (only enforced if API_SECRET is set in .env)
 function requireAuth(req, res, next) {
   if (!API_SECRET) return next();
@@ -28,8 +38,8 @@ function requireAuth(req, res, next) {
 }
 
 const store = new ReminderStore();
-const whatsapp = new WhatsAppService(store);
-const scheduler = new ReminderScheduler(store, whatsapp, {
+const whatsappManager = new WhatsAppManager(store);
+const scheduler = new ReminderScheduler(store, whatsappManager, {
   defaultTimezone: DEFAULT_TIMEZONE,
 });
 
@@ -38,25 +48,31 @@ app.get('/', (_req, res) => {
   res.sendFile(path.join(__dirname, 'dashboard.html'));
 });
 
-// Health endpoint for Render / Hugging Face / cron-job.org keep-alive pings
-app.get('/health', (_req, res) => {
-  const wa = whatsapp.getStatus();
+// Health endpoint for keep-alive pings
+app.get('/health', (req, res) => {
+  const sId = getSessionId(req);
+  const wa = whatsappManager.getService(sId).getStatus();
   res.json({
     ok: true,
+    sessionId: sId,
     uptimeSeconds: Math.floor(process.uptime()),
     whatsappStatus: wa.status,
     whatsappConnected: wa.connected,
   });
 });
 
-// WhatsApp connection status & QR data URL
-app.get('/api/whatsapp/status', (_req, res) => {
-  res.json(whatsapp.getStatus());
+// WhatsApp connection status & QR data URL for this device session
+app.get('/api/whatsapp/status', (req, res) => {
+  const sId = getSessionId(req);
+  const wa = whatsappManager.getService(sId);
+  res.json(wa.getStatus());
 });
 
-// Disconnect current WhatsApp session and regenerate QR
-app.post('/api/whatsapp/logout', async (_req, res) => {
-  await whatsapp.logout();
+// Disconnect WhatsApp session and regenerate QR for this device session
+app.post('/api/whatsapp/logout', async (req, res) => {
+  const sId = getSessionId(req);
+  const wa = whatsappManager.getService(sId);
+  await wa.logout();
   res.json({ ok: true, message: 'Logged out; new QR code will be generated shortly.' });
 });
 
@@ -67,7 +83,9 @@ app.post('/api/whatsapp/pair-code', async (req, res) => {
     return res.status(400).json({ error: 'phoneNumber is required.' });
   }
   try {
-    const result = await whatsapp.requestPairingCode(phoneNumber);
+    const sId = getSessionId(req);
+    const wa = whatsappManager.getService(sId);
+    const result = await wa.requestPairingCode(phoneNumber);
     return res.json({ ok: true, ...result });
   } catch (err) {
     return res.status(400).json({ error: err.message });
@@ -81,9 +99,12 @@ app.post('/api/whatsapp/send-now', requireAuth, async (req, res) => {
     return res.status(400).json({ error: 'phoneNumber and message are required.' });
   }
 
+  const sId = getSessionId(req);
   try {
-    const result = await whatsapp.sendMessage(phoneNumber, message);
+    const wa = whatsappManager.getService(sId);
+    const result = await wa.sendMessage(phoneNumber, message);
     await store.addLog({
+      sessionId: sId,
       title: title || 'Manual / Instant Send',
       phoneNumber,
       status: 'sent',
@@ -92,6 +113,7 @@ app.post('/api/whatsapp/send-now', requireAuth, async (req, res) => {
     return res.json({ ok: true, ...result });
   } catch (err) {
     await store.addLog({
+      sessionId: sId,
       title: title || 'Manual / Instant Send',
       phoneNumber,
       status: 'failed',
@@ -101,21 +123,25 @@ app.post('/api/whatsapp/send-now', requireAuth, async (req, res) => {
   }
 });
 
-// List all synced WhatsApp schedules
-app.get('/api/schedules', requireAuth, async (_req, res) => {
-  const schedules = await store.getAllSchedules();
+// List synced WhatsApp schedules for this device session
+app.get('/api/schedules', requireAuth, async (req, res) => {
+  const sId = getSessionId(req);
+  const allSchedules = await store.getAllSchedules();
+  const schedules = allSchedules.filter((s) => (s.sessionId || 'default') === sId);
   res.json({ schedules });
 });
 
-// Create or update a schedule from the Flutter app
+// Create or update a schedule from the Flutter app for this device session
 app.post('/api/schedules', requireAuth, async (req, res) => {
   const body = req.body || {};
   if (!body.id || !body.title || !body.time) {
     return res.status(400).json({ error: 'id, title, and time (HH:mm) are required.' });
   }
 
+  const sId = getSessionId(req);
   const normalized = {
     id: String(body.id),
+    sessionId: sId,
     title: String(body.title).trim(),
     note: String(body.note || '').trim(),
     category: String(body.category || 'General').trim(),
@@ -139,9 +165,11 @@ app.delete('/api/schedules/:id', requireAuth, async (req, res) => {
   res.json({ ok: true, removed });
 });
 
-// Delivery logs
-app.get('/api/logs', requireAuth, async (_req, res) => {
-  const logs = await store.getLogs(30);
+// Delivery logs for this device session
+app.get('/api/logs', requireAuth, async (req, res) => {
+  const sId = getSessionId(req);
+  const allLogs = await store.getLogs(50);
+  const logs = allLogs.filter((l) => (l.sessionId || 'default') === sId);
   res.json({ logs });
 });
 
@@ -149,18 +177,18 @@ async function bootstrap() {
   await store.init(MONGO_URI);
   scheduler.start();
 
-  whatsapp.start().catch((err) => {
-    console.error('[WhatsApp] Initial startup error:', err.message);
-  });
+  // Initialize default session quietly
+  whatsappManager.getService('default');
 
   const server = app.listen(PORT, '0.0.0.0', () => {
     console.log(`\n🚀 WhatsApp Reminder Backend running on port ${PORT}`);
-    console.log(`📱 Open your site in your browser to scan the WhatsApp QR code.\n`);
+    console.log(`📱 Multi-session device isolation enabled.\n`);
   });
 
   const shutdown = async () => {
     console.log('\nShutting down gracefully...');
     scheduler.stop();
+    await whatsappManager.closeAll();
     await store.close();
     server.close(() => process.exit(0));
   };
@@ -173,4 +201,3 @@ bootstrap().catch((err) => {
   console.error('Fatal startup error:', err);
   process.exit(1);
 });
-
