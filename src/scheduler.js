@@ -61,10 +61,7 @@ export function shouldTriggerSchedule(schedule, now = new Date(), fallbackTimeZo
     return { due: false };
   }
 
-  // Force local Pakistan timezone if user timezone is missing or invalid UTC
-  const effectiveTz = (schedule.timezone && schedule.timezone !== 'UTC')
-    ? schedule.timezone
-    : (fallbackTimeZone || 'Asia/Karachi');
+  const effectiveTz = schedule.timezone || fallbackTimeZone || 'Asia/Karachi';
 
   const local = getLocalTimeParts(now, effectiveTz);
 
@@ -165,12 +162,16 @@ export class ReminderScheduler {
         if (!decision.due) continue;
 
         const messageText = buildReminderMessage(schedule);
+        const sessionId = schedule.sessionId || 'default';
         try {
           const service = this.whatsappManager?.getService
-            ? this.whatsappManager.getService(schedule.sessionId || 'default')
+            ? this.whatsappManager.getService(sessionId)
             : this.whatsappManager;
+          if (service?.waitUntilConnected && service.status !== 'connected') {
+            await service.waitUntilConnected(5000);
+          }
           const result = await service.sendMessage(schedule.phoneNumber, messageText);
-          console.log(`[Scheduler] Sent WhatsApp reminder "${schedule.title}" to ${schedule.phoneNumber} (session: ${schedule.sessionId || 'default'})`);
+          console.log(`[Scheduler] Sent WhatsApp reminder "${schedule.title}" to ${schedule.phoneNumber} (session: ${sessionId})`);
 
           await this.store.upsertSchedule({
             ...schedule,
@@ -183,6 +184,7 @@ export class ReminderScheduler {
           });
 
           await this.store.addLog({
+            sessionId,
             scheduleId: schedule.id,
             title: schedule.title,
             phoneNumber: schedule.phoneNumber,
@@ -197,6 +199,7 @@ export class ReminderScheduler {
             lastStatus: `failed: ${err.message}`,
           });
           await this.store.addLog({
+            sessionId,
             scheduleId: schedule.id,
             title: schedule.title,
             phoneNumber: schedule.phoneNumber,

@@ -41,6 +41,9 @@ export class WhatsAppService {
     this.reconnectTimer = null;
     this.clearAuthFn = null;
     this.keepAliveTimer = null;
+    this.startPromise = null;
+    this.hasLinkedCreds = false;
+    this.isStopping = false;
   }
 
   getStatus() {
@@ -55,10 +58,46 @@ export class WhatsAppService {
     };
   }
 
+  async waitUntilConnected(timeoutMs = 5000) {
+    if (this.status === 'connected') return true;
+    const deadline = Date.now() + timeoutMs;
+    while (Date.now() < deadline) {
+      if (this.status === 'connected') return true;
+      if (this.status === 'disconnected' || this.status === 'waiting_qr') return false;
+      await new Promise((r) => setTimeout(r, 250));
+    }
+    return this.status === 'connected';
+  }
+
   async start() {
+    if (this.startPromise) {
+      return this.startPromise;
+    }
+
+    this.isStopping = false;
+    this.startPromise = this._doStart().finally(() => {
+      this.startPromise = null;
+    });
+    return this.startPromise;
+  }
+
+  async _doStart() {
     if (this.reconnectTimer) {
       clearTimeout(this.reconnectTimer);
       this.reconnectTimer = null;
+    }
+    if (this.keepAliveTimer) {
+      clearInterval(this.keepAliveTimer);
+      this.keepAliveTimer = null;
+    }
+
+    // Close any prior socket cleanly before creating a new one (never logout)
+    if (this.sock) {
+      try {
+        this.sock.ev?.removeAllListeners?.();
+        this.sock.end?.(undefined);
+      } catch (_) {}
+      this.sock = null;
     }
 
     this.status = 'initializing';
@@ -88,6 +127,8 @@ export class WhatsAppService {
       };
     }
 
+    this.hasLinkedCreds = Boolean(state?.creds?.registered || state?.creds?.me?.id);
+
     let version;
     try {
       const latest = await fetchLatestBaileysVersion();
@@ -98,7 +139,7 @@ export class WhatsAppService {
 
     const logger = pino({ level: 'silent' });
 
-    this.sock = makeWASocket({
+    const sock = makeWASocket({
       version,
       auth: state,
       logger,
@@ -107,10 +148,15 @@ export class WhatsAppService {
       markOnlineOnConnect: false,
       syncFullHistory: false,
     });
+    this.sock = sock;
 
-    this.sock.ev.on('creds.update', saveCreds);
+    sock.ev.on('creds.update', async () => {
+      this.hasLinkedCreds = Boolean(state?.creds?.registered || state?.creds?.me?.id);
+      await saveCreds();
+    });
 
-    this.sock.ev.on('connection.update', async (update) => {
+    sock.ev.on('connection.update', async (update) => {
+      if (this.sock !== sock || this.isStopping) return;
       const { connection, lastDisconnect, qr } = update;
 
       if (qr) {
@@ -123,28 +169,30 @@ export class WhatsAppService {
           console.error('[WhatsApp] Failed to encode QR image:', err.message);
         }
 
-        console.log('\n[WhatsApp] Scan this QR code in WhatsApp -> Linked Devices -> Link a Device:');
-        qrcodeTerminal.generate(qr, { small: true });
-        console.log('[WhatsApp] Or open the web dashboard in your browser to scan the QR image.\n');
+        console.log(`\n[WhatsApp:${this.sessionId}] QR ready for linking.`);
+        if (this.sessionId === 'default') {
+          qrcodeTerminal.generate(qr, { small: true });
+        }
       }
 
       if (connection === 'open') {
         this.status = 'connected';
+        this.hasLinkedCreds = true;
         this.qrRaw = null;
         this.qrDataUrl = null;
         this.lastError = null;
         this.connectedUser = {
-          id: this.sock.user?.id || null,
-          name: this.sock.user?.name || 'Linked WhatsApp Account',
+          id: sock.user?.id || null,
+          name: sock.user?.name || 'Linked WhatsApp Account',
         };
-        console.log(`[WhatsApp] Connected successfully as ${this.connectedUser.id}`);
+        console.log(`[WhatsApp:${this.sessionId}] Connected successfully as ${this.connectedUser.id}`);
 
         // Periodic keep-alive heartbeat to prevent idle connection drops
         if (this.keepAliveTimer) clearInterval(this.keepAliveTimer);
         this.keepAliveTimer = setInterval(async () => {
-          if (this.status === 'connected' && this.sock) {
+          if (this.status === 'connected' && this.sock === sock) {
             try {
-              await this.sock.sendPresenceUpdate('available');
+              await sock.sendPresenceUpdate('available');
             } catch (_) {}
           }
         }, 25000);
@@ -157,18 +205,30 @@ export class WhatsAppService {
         }
         const statusCode = lastDisconnect?.error?.output?.statusCode;
         const isLoggedOut = statusCode === DisconnectReason.loggedOut;
+        const isQrTimeout =
+          statusCode === DisconnectReason.timedOut ||
+          statusCode === 408 ||
+          String(lastDisconnect?.error?.message || '').toLowerCase().includes('qr');
+
         this.connectedUser = null;
+        this.qrRaw = null;
+        this.qrDataUrl = null;
         this.lastError = lastDisconnect?.error?.message || `Disconnected (code ${statusCode ?? 'unknown'})`;
 
         if (isLoggedOut) {
-          console.log('[WhatsApp] Session logged out. Clearing saved credentials and generating a fresh QR...');
+          console.log(`[WhatsApp:${this.sessionId}] Session logged out. Clearing saved credentials...`);
+          this.hasLinkedCreds = false;
           this.status = 'disconnected';
           if (this.clearAuthFn) {
             await this.clearAuthFn();
           }
           this.scheduleReconnect(2000);
+        } else if (!this.hasLinkedCreds && isQrTimeout) {
+          // Avoid endless background QR regeneration loops for abandoned unlinked sessions
+          console.log(`[WhatsApp:${this.sessionId}] Idle QR timed out; pausing until client reconnects.`);
+          this.status = 'disconnected';
         } else {
-          console.log(`[WhatsApp] Connection closed (${this.lastError}). Reconnecting in 5s...`);
+          console.log(`[WhatsApp:${this.sessionId}] Connection closed (${this.lastError}). Reconnecting in 5s...`);
           this.status = 'reconnecting';
           this.scheduleReconnect(5000);
         }
@@ -176,11 +236,31 @@ export class WhatsAppService {
     });
   }
 
+  stop() {
+    this.isStopping = true;
+    if (this.reconnectTimer) {
+      clearTimeout(this.reconnectTimer);
+      this.reconnectTimer = null;
+    }
+    if (this.keepAliveTimer) {
+      clearInterval(this.keepAliveTimer);
+      this.keepAliveTimer = null;
+    }
+    if (this.sock) {
+      try {
+        this.sock.ev?.removeAllListeners?.();
+        this.sock.end?.(undefined);
+      } catch (_) {}
+      this.sock = null;
+    }
+  }
+
   scheduleReconnect(delayMs) {
+    if (this.isStopping) return;
     if (this.reconnectTimer) clearTimeout(this.reconnectTimer);
     this.reconnectTimer = setTimeout(() => {
       this.start().catch((err) => {
-        console.error('[WhatsApp] Reconnect failed:', err.message);
+        console.error(`[WhatsApp:${this.sessionId}] Reconnect failed:`, err.message);
         this.lastError = err.message;
         this.scheduleReconnect(10000);
       });
@@ -198,6 +278,7 @@ export class WhatsAppService {
     if (this.clearAuthFn) {
       await this.clearAuthFn();
     }
+    this.hasLinkedCreds = false;
     this.qrRaw = null;
     this.qrDataUrl = null;
     this.connectedUser = null;
@@ -217,10 +298,22 @@ export class WhatsAppService {
       );
     }
 
-    if (!this.sock) {
+    if (!this.sock || this.status === 'disconnected') {
       await this.start();
-      // Give the socket a brief moment to initialize before requesting code
-      await new Promise((resolve) => setTimeout(resolve, 1500));
+    } else if (this.startPromise) {
+      await this.startPromise;
+    }
+
+    // Wait briefly until Baileys socket finishes handshake and enters waiting_qr
+    const deadline = Date.now() + 10000;
+    while (Date.now() < deadline) {
+      if (this.status === 'connected') {
+        throw new Error('WhatsApp is already connected.');
+      }
+      if (this.sock && (this.qrRaw || this.status === 'waiting_qr')) {
+        break;
+      }
+      await new Promise((resolve) => setTimeout(resolve, 250));
     }
 
     if (!this.sock) {
@@ -291,23 +384,98 @@ export class WhatsAppManager {
     this.services = new Map();
   }
 
+  normalizeSessionId(sessionId = 'default') {
+    return (
+      String(sessionId || 'default').replace(/[^a-zA-Z0-9_-]/g, '').slice(0, 50) || 'default'
+    );
+  }
+
   getService(sessionId = 'default') {
-    const cleanId =
-        String(sessionId || 'default').replace(/[^a-zA-Z0-9_-]/g, '').slice(0, 50) || 'default';
-    if (!this.services.has(cleanId)) {
-      const service = new WhatsAppService(this.store, cleanId);
+    const cleanId = this.normalizeSessionId(sessionId);
+    let service = this.services.get(cleanId);
+    if (!service) {
+      service = new WhatsAppService(this.store, cleanId);
       this.services.set(cleanId, service);
       service.start().catch((err) => {
         console.warn(`[WhatsApp] Start error for session ${cleanId}:`, err.message);
       });
+    } else if (service.status === 'disconnected' && !service.isStopping) {
+      service.start().catch((err) => {
+        console.warn(`[WhatsApp] Restart error for session ${cleanId}:`, err.message);
+      });
     }
-    return this.services.get(cleanId);
+    return service;
+  }
+
+  /**
+   * Restores all previously linked WhatsApp sessions from MongoDB or local auth folders
+   * on server boot so every user's automated reminders continue running across restarts.
+   */
+  async restoreSavedSessions() {
+    const restoredIds = new Set();
+    const mongoDb = this.store?.getMongoDb?.();
+
+    if (mongoDb) {
+      try {
+        const collections = await mongoDb.listCollections({ name: /^wa_auth_/ }).toArray();
+        for (const colInfo of collections) {
+          const name = colInfo.name;
+          const credsDoc = await mongoDb.collection(name).findOne({ _id: 'creds' });
+          if (!credsDoc?.value) continue;
+          try {
+            const parsed = JSON.parse(credsDoc.value);
+            if (!parsed?.registered && !parsed?.me?.id) continue;
+          } catch {
+            continue;
+          }
+          const sessionId = name === 'wa_auth_state' ? 'default' : name.slice('wa_auth_'.length);
+          if (sessionId) restoredIds.add(sessionId);
+        }
+      } catch (err) {
+        console.warn('[WhatsAppManager] Failed to scan MongoDB sessions:', err.message);
+      }
+    } else {
+      try {
+        const parentDir = path.dirname(AUTH_DIR);
+        const baseName = path.basename(AUTH_DIR);
+        const entries = await fs.readdir(parentDir, { withFileTypes: true });
+        for (const entry of entries) {
+          if (!entry.isDirectory()) continue;
+          if (entry.name !== baseName && !entry.name.startsWith(`${baseName}_`)) continue;
+          const credsPath = path.join(parentDir, entry.name, 'creds.json');
+          try {
+            const raw = await fs.readFile(credsPath, 'utf8');
+            const parsed = JSON.parse(raw);
+            if (!parsed?.registered && !parsed?.me?.id) continue;
+            const sessionId =
+              entry.name === baseName ? 'default' : entry.name.slice(baseName.length + 1);
+            if (sessionId) restoredIds.add(sessionId);
+          } catch {
+            // Skip unlinked / unreadable folders
+          }
+        }
+      } catch (err) {
+        console.warn('[WhatsAppManager] Failed to scan local auth dirs:', err.message);
+      }
+    }
+
+    if (restoredIds.size > 0) {
+      console.log(`[WhatsAppManager] Restoring ${restoredIds.size} linked session(s): ${[...restoredIds].join(', ')}`);
+      await Promise.all(
+        [...restoredIds].map((id) =>
+          this.getService(id).start().catch((err) => {
+            console.warn(`[WhatsAppManager] Failed to restore session ${id}:`, err.message);
+          })
+        )
+      );
+    }
   }
 
   async closeAll() {
     for (const service of this.services.values()) {
       try {
-        if (service.sock) await service.sock.logout();
+        // Only close the socket cleanly; NEVER call logout() on server shutdown/sleep!
+        service.stop();
       } catch (_) {}
     }
     this.services.clear();

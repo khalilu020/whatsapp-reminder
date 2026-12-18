@@ -3,9 +3,10 @@ import assert from 'node:assert/strict';
 import {
   buildReminderMessage,
   getLocalTimeParts,
+  ReminderScheduler,
   shouldTriggerSchedule,
 } from '../src/scheduler.js';
-import { formatPhoneToJid } from '../src/whatsapp.js';
+import { formatPhoneToJid, WhatsAppManager } from '../src/whatsapp.js';
 
 test('formatPhoneToJid cleans symbols and formats JID', () => {
   assert.equal(formatPhoneToJid('+92 300-1234567'), '923001234567@s.whatsapp.net');
@@ -80,5 +81,83 @@ test('buildReminderMessage uses customMessage if set, else builds structured rem
   assert.match(generated, /Math Class/);
   assert.match(generated, /Room 204/);
   assert.match(generated, /10:00/);
+});
+
+test('WhatsAppManager isolates services per sessionId and closeAll does not call logout', async () => {
+  const manager = new WhatsAppManager(null);
+  let loggedOutCalled = false;
+  let endedCalled = 0;
+
+  // Seed two mock services for two different users
+  const s1 = { sessionId: 'user-a', sock: { logout: async () => { loggedOutCalled = true; }, end: () => { endedCalled++; }, ev: { removeAllListeners() {} } }, stop() { this.sock.end(); } };
+  const s2 = { sessionId: 'user-b', sock: { logout: async () => { loggedOutCalled = true; }, end: () => { endedCalled++; }, ev: { removeAllListeners() {} } }, stop() { this.sock.end(); } };
+  manager.services.set('user-a', s1);
+  manager.services.set('user-b', s2);
+
+  assert.equal(manager.normalizeSessionId('user-a'), 'user-a');
+  assert.notEqual(manager.services.get('user-a'), manager.services.get('user-b'));
+
+  await manager.closeAll();
+  assert.equal(loggedOutCalled, false);
+  assert.equal(endedCalled, 2);
+  assert.equal(manager.services.size, 0);
+});
+
+test('ReminderScheduler routes reminders to each user isolated session and logs sessionId', async () => {
+  const now = new Date('2026-11-20T09:30:00Z');
+  const sentCalls = [];
+  const logs = [];
+  const schedules = [
+    {
+      id: 'sched-a',
+      sessionId: 'device-user-A',
+      title: 'User A Reminder',
+      date: '2026-11-20',
+      time: '09:30',
+      daysOfWeek: [],
+      timezone: 'UTC',
+      phoneNumber: '923001111111',
+      whatsappEnabled: true,
+      enabled: true,
+    },
+    {
+      id: 'sched-b',
+      sessionId: 'device-user-B',
+      title: 'User B Reminder',
+      date: '2026-11-20',
+      time: '09:30',
+      daysOfWeek: [],
+      timezone: 'UTC',
+      phoneNumber: '923002222222',
+      whatsappEnabled: true,
+      enabled: true,
+    },
+  ];
+
+  const mockStore = {
+    getAllSchedules: async () => schedules,
+    upsertSchedule: async (s) => s,
+    addLog: async (l) => logs.push(l),
+  };
+
+  const mockManager = {
+    getService: (sessionId) => ({
+      status: 'connected',
+      waitUntilConnected: async () => true,
+      sendMessage: async (phoneNumber, text) => {
+        sentCalls.push({ sessionId, phoneNumber, text });
+        return { messageId: `msg-${sessionId}`, sentAt: now.toISOString() };
+      },
+    }),
+  };
+
+  const scheduler = new ReminderScheduler(mockStore, mockManager);
+  await scheduler.tick(now);
+
+  assert.equal(sentCalls.length, 2);
+  assert.equal(sentCalls[0].sessionId, 'device-user-A');
+  assert.equal(sentCalls[1].sessionId, 'device-user-B');
+  assert.equal(logs[0].sessionId, 'device-user-A');
+  assert.equal(logs[1].sessionId, 'device-user-B');
 });
 

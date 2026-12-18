@@ -51,10 +51,12 @@ app.get('/', (_req, res) => {
 // Health endpoint for keep-alive pings
 app.get('/health', (req, res) => {
   const sId = getSessionId(req);
-  const wa = whatsappManager.getService(sId).getStatus();
+  const existing = whatsappManager.services.get(sId);
+  const wa = existing ? existing.getStatus() : { status: 'disconnected', connected: false };
   res.json({
     ok: true,
     sessionId: sId,
+    activeSessions: whatsappManager.services.size,
     uptimeSeconds: Math.floor(process.uptime()),
     whatsappStatus: wa.status,
     whatsappConnected: wa.connected,
@@ -175,10 +177,8 @@ app.get('/api/logs', requireAuth, async (req, res) => {
 
 async function bootstrap() {
   await store.init(MONGO_URI);
+  await whatsappManager.restoreSavedSessions();
   scheduler.start();
-
-  // Initialize default session quietly
-  whatsappManager.getService('default');
 
   const server = app.listen(PORT, '0.0.0.0', () => {
     console.log(`\n🚀 WhatsApp Reminder Backend running on port ${PORT}`);
